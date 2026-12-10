@@ -1,0 +1,125 @@
+// ============================================================
+// métricas_SF_FAM — Power Query (independente, sem aba de parâmetros)
+// Crie 2 consultas: Dados > Obter Dados > De Outras Fontes > Consulta Nula > Editor Avançado
+// ============================================================
+
+
+// ============================================================
+// CONSULTA 1 — nome: qOriginal
+// Export do Salesforce (MessagingSessionMetrics) como veio.
+// >>> Troque o caminho na linha "Caminho" pelo local do arquivo do dia <<<
+// ============================================================
+let
+    Caminho = "C:\Users\SEU_USUARIO\Downloads\Base_metricas_fam.xlsx",
+    Fonte = Excel.Workbook(File.Contents(Caminho), null, true),
+    Aba = Fonte{0}[Data],
+    Cabecalho = Table.PromoteHeaders(Aba, [PromoteAllScalars = true]),
+    SoLinhasValidas = Table.SelectRows(Cabecalho, each [MessagingSessionId] <> null and [MessagingSessionId] <> ""),
+    Tipos = Table.TransformColumnTypes(SoLinhasValidas, {
+        {"MessagingSessionId", type text},
+        {"MessagingSessionMetricType", type text},
+        {"MessagingSessionMetricValue", type number}
+    })
+in
+    Tipos
+
+
+// ============================================================
+// CONSULTA 2 — nome: qPivotada
+// 1 linha por sessão, 1 coluna por métrica, horário de Brasília, DH/FH.
+// ============================================================
+let
+    Metricas = {
+        "ServiceRepFirstResponseTime", "ServiceRepAcceptToFirstResponseTime",
+        "AverageAgentResponseTime", "MaxAgentResponseTime",
+        "AverageEndUserResponseTime", "MaxEndUserResponseTime",
+        "AgentMessageCount", "EndUserMessageCount"
+    },
+
+    // ---------- Horário de atendimento (DH = dentro, FH = fora) ----------
+    // Vale a regra com a maior Vigencia <= data da sessão. Num: 1 = seg ... 7 = dom.
+    // Abre/Fecha em minutos do dia; Fecha é exclusiva (20:00:00 em ponto já é FH).
+    // Para uma nova mudança, acrescente um bloco com a nova Vigencia.
+    Regras = Table.Buffer(Table.FromRecords(
+        // até 01/12/2026: seg–sex 08–20, sáb 08–13, dom fechado
+        List.Transform({1..7}, (n) => [Vig = #date(2000, 1, 1), Num = n,
+            AbreMin = if n <= 5 then 8*60 else if n = 6 then 8*60 else 0,
+            FechaMin = if n <= 5 then 20*60 else if n = 6 then 13*60 else 0])
+        &
+        // a partir de 02/12/2026: seg–sex 08–20, sábado e domingo FH
+        List.Transform({1..7}, (n) => [Vig = #date(2026, 12, 2), Num = n,
+            AbreMin = if n <= 5 then 8*60 else 0,
+            FechaMin = if n <= 5 then 20*60 else 0])
+    )),
+    Classifica = (dt as nullable datetime) as text =>
+        if dt = null then "FH" else
+        let d = DateTime.Date(dt),
+            n = Date.DayOfWeek(d, Day.Monday) + 1,
+            t = DateTime.Time(dt),
+            m = Time.Hour(t) * 60 + Time.Minute(t) + Time.Second(t) / 60,
+            cand = Table.SelectRows(Regras, each [Vig] <= d and [Num] = n),
+            r = if Table.IsEmpty(cand) then null else Table.Max(cand, "Vig")
+        in if r = null then "FH" else if m >= r[AbreMin] and m < r[FechaMin] then "DH" else "FH",
+
+    // "2026-12-01T03:33:11.000+0000" (UTC) -> datetime de Brasília (UTC-3)
+    ParaBrasilia = (v as any) as nullable datetime =>
+        if v = null or v = "" then null
+        else if Value.Is(v, type datetime) then v - #duration(0, 3, 0, 0)
+        else
+            let s = Text.From(v),
+                d = #datetime(
+                    Number.From(Text.Middle(s, 0, 4)), Number.From(Text.Middle(s, 5, 2)),
+                    Number.From(Text.Middle(s, 8, 2)), Number.From(Text.Middle(s, 11, 2)),
+                    Number.From(Text.Middle(s, 14, 2)), Number.From(Text.Middle(s, 17, 2)))
+            in d - #duration(0, 3, 0, 0),
+
+    Origem = qOriginal,
+    SoMetricasConhecidas = Table.SelectRows(Origem, each List.Contains(Metricas, [MessagingSessionMetricType])),
+    Colunas = Table.SelectColumns(SoMetricasConhecidas, {
+        "MessagingSessionId", "MessagingSessionMetricType", "MessagingSessionMetricValue",
+        "MessagingSession.Name", "MessagingSession.Case.CaseNumber", "MessagingSession.Case.Fila__c",
+        "MessagingSession.AgentType", "MessagingSession.EndedByType", "MessagingSession.Owner.Name",
+        "MessagingSession.Case.Status", "MessagingSession.Case.Origin",
+        "MessagingSession.StartTime", "MessagingSession.AcceptTime", "MessagingSession.EndTime"
+    }),
+
+    // métricas viram colunas
+    Pivot = Table.Pivot(Colunas, Metricas, "MessagingSessionMetricType", "MessagingSessionMetricValue", List.Sum),
+    // Qtd_Metricas = linhas do original por sessão (deve dar 8; diferente de 8 = conferir)
+    Contagem = Table.Group(Colunas, {"MessagingSessionId"}, {{"Qtd_Metricas", each Table.RowCount(_), Int64.Type}}),
+    ComContagem = Table.NestedJoin(Pivot, {"MessagingSessionId"}, Contagem, {"MessagingSessionId"}, "c", JoinKind.LeftOuter),
+    Expande = Table.ExpandTableColumn(ComContagem, "c", {"Qtd_Metricas"}),
+
+    Renomeia = Table.RenameColumns(Expande, {
+        {"MessagingSession.Name", "MS_Nome"}, {"MessagingSession.Case.CaseNumber", "CaseNumber"},
+        {"MessagingSession.Case.Fila__c", "Fila"}, {"MessagingSession.AgentType", "AgentType"},
+        {"MessagingSession.EndedByType", "EndedByType"}, {"MessagingSession.Owner.Name", "Operador"},
+        {"MessagingSession.Case.Status", "Case_Status"}, {"MessagingSession.Case.Origin", "Case_Origem"}
+    }),
+    Inicio = Table.AddColumn(Renomeia, "Inicio", each ParaBrasilia([MessagingSession.StartTime]), type datetime),
+    Aceite = Table.AddColumn(Inicio, "Aceite", each ParaBrasilia([MessagingSession.AcceptTime]), type datetime),
+    Fim = Table.AddColumn(Aceite, "Fim", each ParaBrasilia([MessagingSession.EndTime]), type datetime),
+    Fila = Table.ReplaceValue(Fim, null, "Sem fila", Replacer.ReplaceValue, {"Fila"}),
+    Data = Table.AddColumn(Fila, "Data", each DateTime.Date([Inicio]), type date),
+    Mes = Table.AddColumn(Data, "Mes", each Date.StartOfMonth([Data]), type date),
+    Hora = Table.AddColumn(Mes, "Hora", each Time.Hour(DateTime.Time([Inicio])), Int64.Type),
+    DiaSemana = Table.AddColumn(Hora, "DiaSemana", each Date.DayOfWeekName([Data], "pt-BR"), type text),
+    Horario = Table.AddColumn(DiaSemana, "Horario", each Classifica([Inicio]), type text),
+    Chave = Table.AddColumn(Horario, "Chave_Data_Hora",
+        each Date.ToText([Data], "yyyy-MM-dd") & " " & Text.PadStart(Text.From([Hora]), 2, "0"), type text),
+    Segmento = Table.AddColumn(Chave, "Segmento", each
+        if Text.StartsWith([Fila], "Receptivo Aluno") then "Aluno"
+        else if Text.Contains([Fila], "Candidato") then "Candidato"
+        else if [Fila] = "Sem fila" then "Sem fila" else "Outros", type text),
+    TMT = Table.AddColumn(Segmento, "TMT_Tratativa_s", each
+        if [Aceite] = null or [Fim] = null then null
+        else Duration.TotalSeconds([Fim] - [Aceite]), type number),
+    TiposMetricas = Table.TransformColumnTypes(TMT,
+        List.Transform(Metricas, each {_, type number}) & {{"CaseNumber", Int64.Type}}),
+    Ordem = Table.SelectColumns(TiposMetricas, {
+        "MessagingSessionId", "MS_Nome", "CaseNumber", "Fila", "AgentType", "EndedByType", "Operador",
+        "Case_Status", "Case_Origem", "Inicio", "Aceite", "Fim", "Data", "Mes", "Hora", "DiaSemana", "Horario"
+    } & Metricas & {"Qtd_Metricas", "Chave_Data_Hora", "Segmento", "TMT_Tratativa_s"}),
+    Ordena = Table.Sort(Ordem, {{"Inicio", Order.Ascending}, {"MS_Nome", Order.Ascending}})
+in
+    Ordena
